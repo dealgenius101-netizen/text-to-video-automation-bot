@@ -35,7 +35,20 @@ if not DATABASE_URL:
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY missing")
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(
+        timeout=240_000,  # milliseconds (4 minutes)
+        retry_options=types.HttpRetryOptions(
+            attempts=1,          # IMPORTANT: disable SDK retries (you already retry outside)
+            initial_delay=1.0,
+            exp_base=2,
+            max_delay=10.0,
+            jitter=1,
+            http_status_codes=[408, 429, 500, 502, 503, 504],
+        ),
+    ),
+)
 
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
 
@@ -332,37 +345,51 @@ def process_one(row):
     print(f"[hero] prompt ready chars={len(prompt)} model={MODEL}")
 
     # --- Gemini generate (retry) ---
-    t0 = time.time()
-    last_err = None
-    response = None
+    import random
+
+    buf = BytesIO()
+    ref_img.save(buf, format="PNG")
+    ref_png = buf.getvalue()
 
     print("[hero] calling gemini generate_content...")
+
+    response = None
+    last_err = None
+
     for attempt in range(1, 4):  # 3 attempts
         try:
+            t_attempt = time.time()
             print(f"[hero][gemini] attempt {attempt}/3")
+
             response = client.models.generate_content(
                 model=MODEL,
-                contents=[prompt, ref_img],
+                contents=[
+                    prompt,
+                    types.Part.from_bytes(data=ref_png, mime_type="image/png"),
+                ],
                 config=types.GenerateContentConfig(
-                    # Pro docs show TEXT+IMAGE for gemini-3-pro-image-preview examples
                     response_modalities=["TEXT", "IMAGE"],
                     image_config=types.ImageConfig(
                         aspect_ratio="9:16",
-                        image_size="2K",   # Pro supports 1K/2K/4K
+                        image_size="2K",
                     ),
                 ),
             )
-            dt = time.time() - t0
-            print(f"[hero][gemini] response received in {dt:.1f}s")
+
+            print(f"[hero][gemini] attempt {attempt} ok in {time.time() - t_attempt:.1f}s")
             break
+
         except Exception as e:
             last_err = e
-            dt = time.time() - t0
-            print(f"[hero][gemini] attempt {attempt} failed after {dt:.1f}s: {type(e).__name__}: {e}")
-            time.sleep(2 * attempt)
+            print(f"[hero][gemini] attempt {attempt} failed in {time.time() - t_attempt:.1f}s: {type(e).__name__}: {e}")
+
+            # exponential backoff + jitter
+            sleep_s = min(60, (2 ** (attempt - 1)) * 5) + random.uniform(0, 3)
+            print(f"[hero][gemini] sleeping {sleep_s:.1f}s before retry")
+            time.sleep(sleep_s)
 
     if response is None:
-        raise RuntimeError(f"Gemini image generation failed after retries: {last_err}")
+        raise RuntimeError(f"Gemini image generation failed after retries: {type(last_err).__name__}: {last_err}")
 
     # --- Extract inline image bytes ---
     hero_bytes, hero_mime = extract_inline_image_bytes(response)
@@ -390,7 +417,38 @@ def process_one(row):
     print(f"[hero] uploaded hero_url={public_url}")
 
     return product_id, public_url
+def unlock_job(product_id: str):
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE products SET locked_at=NULL, locked_by=NULL WHERE id=%s",
+                (product_id,),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
+
+def requeue_job(product_id: str, error_msg: str):
+    # Put it back to REF_UPLOADED so it can be retried later
+    conn = get_db_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE products
+                SET status='REF_UPLOADED',
+                    locked_at=NULL,
+                    locked_by=NULL,
+                    error=%s
+                WHERE id=%s
+                """,
+                (error_msg, product_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 # -----------------------------
 # MAIN LOOP
@@ -408,13 +466,38 @@ def main():
 
         for row in jobs:
             product_id = row[0]
+
             try:
                 pid, hero_url = process_one(row)
                 set_hero_done(pid, hero_url)
                 print(f"✅ HERO_DONE: {pid} {hero_url}")
+
+            except KeyboardInterrupt:
+                # Very important: don't leave locks behind when you stop the worker
+                print(f"[hero] KeyboardInterrupt — unlocking {product_id} and exiting")
+                unlock_job(product_id)
+                raise
+
             except Exception as e:
-                print(f"❌ FAILED: {product_id} {e}")
-                set_failed(product_id, f"hero_failed: {type(e).__name__}: {e}")
+                msg = f"hero_failed: {type(e).__name__}: {e}"
+                print(f"❌ FAILED: {product_id} {msg}")
+
+                # Treat Gemini transient failures as retryable
+                s = str(e)
+                transient = (
+                    "503" in s
+                    or "UNAVAILABLE" in s
+                    or "Deadline expired" in s
+                    or "timeout" in s.lower()
+                    or "ReadTimeout" in s
+                )
+
+                if transient:
+                    print(f"[hero] transient error → requeue {product_id}")
+                    requeue_job(product_id, msg)
+                    time.sleep(10)  # small cooldown so you don't hammer the API
+                else:
+                    set_failed(product_id, msg)
 
 
 if __name__ == "__main__":
